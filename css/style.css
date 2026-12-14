@@ -157,7 +157,7 @@ dialog input[type="date"] { -webkit-appearance: none; appearance: none; min-heig
 .type-row .sub { grid-area: s; display: grid; grid-template-columns: 1fr 96px auto; gap: 8px; align-items: center; }
 .type-row input[type="color"] { grid-area: c; width: 40px; height: 40px; border: 0; padding: 0; background: none; border-radius: 10px; cursor: pointer; }
 .type-row [data-f="name"] { grid-area: n; }
-.type-row input[type="text"], .type-row input[type="number"] { padding: 8px 10px !important; font-size: 15px; background: var(--card) !important; }
+.type-row input[type="text"], .type-row input[type="number"] { padding: 8px 10px !important; font-size: 16px; background: var(--card) !important; }
 .type-row .chk { flex-direction: row; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
 .type-row .del { grid-area: d; width: 34px; height: 34px; font-size: 14px; background: var(--card); }
 
@@ -174,8 +174,10 @@ dialog input[type="date"] { -webkit-appearance: none; appearance: none; min-heig
   -webkit-backdrop-filter: blur(18px) saturate(1.4); backdrop-filter: blur(18px) saturate(1.4); border-top: 1px solid rgba(255,255,255,.06); }
 .tabbar button { flex: 1; max-width: 140px; border: 0; background: none; color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 2px;
   padding: 6px 0 4px; border-radius: 14px; font-size: 11px; font-weight: 600; cursor: pointer; transition: color .15s, background .15s; }
-.tabbar svg { width: 26px; height: 26px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; transition: transform .2s; }
-.tabbar svg .f { fill: currentColor; stroke: none; }
+.tabbar svg, .tabbar svg.ph { width: 26px; height: 26px; transition: transform .2s; }
+.tabbar svg.on { display: none; }
+.tabbar button.on svg.on { display: block; }
+.tabbar button.on svg.off { display: none; }
 .tabbar button.on { color: #b48cff; background: rgba(123,63,228,.14); }
 .tabbar button.on svg { transform: translateY(-1px) scale(1.06); }
 .tab:not([hidden]) { animation: tabIn .22s ease-out; }
@@ -252,3 +254,36 @@ dialog input[type="date"] { -webkit-appearance: none; appearance: none; min-heig
 .fine-row { all: unset; box-sizing: border-box; width: 100%; display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 0; font-size: 15px; cursor: pointer; }
 .fine-row small { display: block; font-size: 12px; color: var(--muted); }
 #fn-del[hidden] { display: none; }
+
+/* ---------- марафоны ---------- */
+.day.mar { box-shadow: inset 0 0 0 3px #b8400c; }
+.day.mar.today { box-shadow: inset 0 0 0 2px #fff, inset 0 0 0 5px #b8400c; }
+.day.mar-pick { box-shadow: inset 0 0 0 3px #ff6a2b; animation: marpick 1s ease-in-out infinite alternate; }
+@keyframes marpick { from { filter: brightness(1); } to { filter: brightness(1.35); } }
+.swatch i.mar-i { background: repeating-linear-gradient(90deg, #ff6a2b 0 4px, #ffb38a 4px 8px); }
+.marathons ul { list-style: none; margin: 8px 0 0; padding: 0; }
+.mr { padding: 10px 0; border-top: 1px solid var(--line); }
+.mr-top { display: grid; grid-template-columns: 1fr auto 34px; align-items: center; gap: 8px; }
+.mr-top small { display: block; color: var(--muted); font-size: 12px; margin-top: 2px; }
+.mr-top b:first-child { border-left: 4px solid var(--mar); padding-left: 8px; }
+.mr-top .icon-btn { width: 32px; height: 32px; font-size: 13px; }
+.mr-sum { font-size: 15px; }
+.mr-bar { height: 6px; border-radius: 99px; background: var(--cell); margin-top: 8px; overflow: hidden; }
+.mr-bar i { display: block; height: 100%; background: var(--mar); border-radius: 99px; }
+.day .mf { font-size: 11px; line-height: 1; }
+
+/* ---------- иконки Phosphor ---------- */
+svg.ph { width: 1em; height: 1em; display: block; flex: none; }
+.icon-btn svg.ph { width: 22px; height: 22px; margin: auto; }
+.mr-top .icon-btn svg.ph, .type-row .del svg.ph { width: 16px; height: 16px; }
+.swatch i.ico { background: none; width: 16px; height: 16px; font-style: normal; font-size: 16px; display: inline-flex; }
+.swatch i.mar-ico { color: #ff6a2b; }
+.day .got svg.ph { width: 11px; height: 11px; }
+.day .mf { display: inline-flex; gap: 1px; }
+.day .mf svg.ph { width: 14px; height: 14px; }
+.tick svg.ph { width: 14px; height: 14px; margin: auto; }
+.icon-btn { color: var(--text); }
+
+/* iOS не зумит поле, если шрифт от 16px */
+input, select, textarea { font-size: 16px; }
+.type-row input[type="text"], .type-row input[type="number"] { font-size: 16px !important; }

@@ -3,6 +3,7 @@
  * days: { 'YYYY-MM-DD': { t: id типа, amt?: сумма, note?: текст, got?: пришли ли деньги (ручная отметка) } }
  * spend: [{ id, m: 'YYYY-MM', name, amt, date?: 'YYYY-MM-DD', paid }]
  * fines: [{ id, date: 'YYYY-MM-DD', amt, why }] — штрафы, вычитаются из заработка этого дня
+ * marathons: [{ id, from: 'YYYY-MM-DD', to: 'YYYY-MM-DD', name, color }] — марафоны смен, отдельная подсветка дней
  */
 (function () {
   const KEY = 'grafik-smen.v1';
@@ -25,6 +26,7 @@
       days: seedDays(),
       spend: seedSpend(),
       fines: [],
+      marathons: [],
     };
   }
 
@@ -43,6 +45,7 @@
       if (!Array.isArray(s.spend)) { s.spend = seedSpend(); s.version = 2; }
       // штрафы появились в третьей
       if (!Array.isArray(s.fines)) { s.fines = seedFines(); s.version = 3; }
+      if (!Array.isArray(s.marathons)) s.marathons = [];
       return s;
     } catch (e) {
       return defaults();

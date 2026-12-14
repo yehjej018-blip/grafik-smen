@@ -1,0 +1,757 @@
+(function () {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const MONTHS = ['Январь', 'Февраль', 'Март', 'Апрель', 'Май', 'Июнь', 'Июль', 'Август', 'Сентябрь', 'Октябрь', 'Ноябрь', 'Декабрь'];
+  const MONTHS_GEN = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря'];
+  const WD = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+  const WD_LONG = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье'];
+
+  let state = Store.load();
+  const now = new Date();
+  let cur = { y: now.getFullYear(), m: now.getMonth() };
+  let brush = state.types[0] ? state.types[0].id : null; // id типа, 'erase' или 'edit'
+  let editing = null; // ключ дня в диалоге
+
+  // ---------- даты ----------
+  const pad = (n) => String(n).padStart(2, '0');
+  const keyOf = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  const parseKey = (k) => { const [y, m, d] = k.split('-').map(Number); return new Date(y, m - 1, d); };
+  const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+  const todayKey = keyOf(now);
+  const rub = (n) => Math.round(n).toLocaleString('ru-RU') + ' ₽';
+  /** С копейками, если они есть: штрафы бывают 39,60 */
+  const rub2 = (n) => (Math.round(n * 100) / 100).toLocaleString('ru-RU', { minimumFractionDigits: Number.isInteger(Math.round(n * 100) / 100) ? 0 : 2, maximumFractionDigits: 2 }) + ' ₽';
+  const plural = (n, a, b, c) => {
+    const m10 = n % 10, m100 = n % 100;
+    if (m10 === 1 && m100 !== 11) return a;
+    if (m10 >= 2 && m10 <= 4 && (m100 < 10 || m100 >= 20)) return b;
+    return c;
+  };
+
+  const typeById = (id) => state.types.find((t) => t.id === id);
+
+  /** Грязными: по ставке или своя сумма */
+  function grossOf(key) {
+    const d = state.days[key];
+    if (!d) return 0;
+    if (typeof d.amt === 'number') return d.amt;
+    const t = typeById(d.t);
+    return t ? Number(t.pay) || 0 : 0;
+  }
+  const finesOn = (key) => (state.fines || []).filter((f) => f.date === key);
+  const fineOf = (key) => finesOn(key).reduce((s, f) => s + (Number(f.amt) || 0), 0);
+  /** Чистыми: заработок дня минус штрафы этого дня */
+  const amountOf = (key) => Math.round((grossOf(key) - fineOf(key)) * 100) / 100;
+  /** Все дни, где есть деньги: смены и дни со штрафами */
+  const moneyKeys = () => [...new Set([...Object.keys(state.days), ...(state.fines || []).map((f) => f.date)])];
+  const isShift = (key) => {
+    const d = state.days[key];
+    const t = d && typeById(d.t);
+    return !!(t && t.isShift);
+  };
+
+  const ymOf = (y, m) => y + '-' + pad(m + 1);
+  const payDate = (key) => addDays(parseKey(key), Number(state.settings.delay) || 0);
+  /** Пришли ли деньги за день: ручная отметка важнее, иначе по дате выплаты */
+  function isGot(key) {
+    const d = state.days[key];
+    if (!amountOf(key)) return false;
+    if (d && typeof d.got === 'boolean') return d.got;
+    return keyOf(payDate(key)) <= todayKey;
+  }
+  const autoGot = (key) => keyOf(payDate(key)) <= todayKey;
+  const fmtK = (n) => (Math.round(n / 100) / 10).toString().replace('.', ',') + 'к';
+  const dayMonth = (k) => { const d = parseKey(k); return d.getDate() + ' ' + MONTHS_GEN[d.getMonth()]; };
+
+  /** Деньги месяца: всего, уже пришло, ещё придёт */
+  function money(y, m) {
+    const keys = monthKeys(y, m).filter((k) => amountOf(k));
+    const total = keys.reduce((s, k) => s + amountOf(k), 0);
+    const got = keys.filter(isGot).reduce((s, k) => s + amountOf(k), 0);
+    const future = keys.filter((k) => !isGot(k));
+    const gross = keys.reduce((s, k) => s + grossOf(k), 0);
+    return { total, got, coming: total - got, future, gross, fines: gross - total };
+  }
+
+  const spendOf = (y, m) => (state.spend || []).filter((i) => i.m === ymOf(y, m));
+
+  /** Хватает ли денег к сроку каждой траты: будущие выплаты раскладываются по датам */
+  function coverage(y, m) {
+    const mo = money(y, m);
+    const base = state.settings.countGot ? mo.got : 0;
+    const by = (lim) => base + mo.future
+      .filter((k) => !lim || keyOf(payDate(k)) <= lim)
+      .reduce((s, k) => s + amountOf(k), 0);
+    const items = spendOf(y, m).filter((i) => !i.paid)
+      .slice().sort((p, q) => (p.date || '9999') < (q.date || '9999') ? -1 : 1);
+    let need = 0;
+    const res = new Map();
+    items.forEach((i) => {
+      need += Number(i.amt) || 0;
+      const have = by(i.date || null);
+      res.set(i.id, { ok: have >= need, short: Math.max(0, need - have) });
+    });
+    return res;
+  }
+
+  function persist() { Store.save(state); render(); }
+
+  // ---------- подсчёты ----------
+  function monthKeys(y, m) {
+    const n = new Date(y, m + 1, 0).getDate();
+    const out = [];
+    for (let i = 1; i <= n; i++) out.push(keyOf(new Date(y, m, i)));
+    return out;
+  }
+
+  /** Дни, которые входят в серию смен длиннее лимита */
+  function longStreakDays() {
+    const keys = Object.keys(state.days).filter(isShift).sort();
+    const bad = new Set();
+    let run = [];
+    const flush = () => { if (run.length > state.settings.maxStreak) run.forEach((k) => bad.add(k)); run = []; };
+    keys.forEach((k) => {
+      if (run.length && keyOf(addDays(parseKey(run[run.length - 1]), 1)) !== k) flush();
+      run.push(k);
+    });
+    flush();
+    return bad;
+  }
+
+  /** Выплаты, которые приходят в этот месяц: дата выплаты → сумма и откуда */
+  function payoutsIn(y, m) {
+    const delay = Number(state.settings.delay) || 0;
+    const map = new Map();
+    moneyKeys().forEach((k) => {
+      const a = amountOf(k);
+      if (!a) return;
+      const pd = addDays(parseKey(k), delay);
+      if (pd.getFullYear() !== y || pd.getMonth() !== m) return;
+      const pk = keyOf(pd);
+      const e = map.get(pk) || { sum: 0, from: [], keys: [] };
+      e.sum += a;
+      e.keys.push(k);
+      e.from.push(parseKey(k).getDate() + ' ' + MONTHS_GEN[parseKey(k).getMonth()].slice(0, 3));
+      map.set(pk, e);
+    });
+    return [...map.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  }
+
+  // ---------- отрисовка ----------
+  function renderWeekdays() {
+    $('weekdays').innerHTML = WD.map((w) => '<span>' + w + '</span>').join('');
+  }
+
+  function renderGrid() {
+    const { y, m } = cur;
+    $('month-title').textContent = MONTHS[m] + ' ' + y;
+    const first = new Date(y, m, 1);
+    const offset = (first.getDay() + 6) % 7;
+    const bad = longStreakDays();
+    const grid = $('grid');
+    grid.innerHTML = '';
+    for (let i = 0; i < offset; i++) grid.appendChild(document.createElement('span'));
+    monthKeys(y, m).forEach((k) => {
+      const d = state.days[k];
+      const t = d && typeById(d.t);
+      const cell = document.createElement('button');
+      cell.type = 'button';
+      cell.className = 'day';
+      cell.dataset.key = k;
+      const dt = parseKey(k);
+      cell.setAttribute('aria-label', dt.getDate() + ' ' + MONTHS_GEN[m] + (t ? ', ' + t.name : ''));
+      if (t) { cell.style.background = t.color; cell.classList.add('filled'); cell.style.color = textColor(t.color); }
+      if (k === todayKey) cell.classList.add('today');
+      if (bad.has(k)) cell.classList.add('over');
+      const custom = d && typeof d.amt === 'number';
+      const lab = custom ? fmtK(d.amt) : t ? esc(t.short || t.name) : '';
+      const flags = (isGot(k) ? '<i class="got" title="Деньги пришли">✓</i>' : '') +
+        (d && d.note ? '<i class="dot" title="' + esc(d.note) + '"></i>' : '') +
+        (fineOf(k) ? '<i class="fine" title="Штраф ' + rub(fineOf(k)) + '">−</i>' : '');
+      if (isGot(k)) cell.classList.add('is-got');
+      cell.innerHTML =
+        '<span class="top"><span class="num">' + dt.getDate() + '</span>' + (flags ? '<span class="flags">' + flags + '</span>' : '') + '</span>' +
+        '<span class="lab' + (custom ? ' money' : '') + '">' + lab + '</span>';
+      grid.appendChild(cell);
+    });
+  }
+
+  function renderSummary() {
+    const keys = monthKeys(cur.y, cur.m);
+    const shifts = keys.filter(isShift).length;
+    const mo = money(cur.y, cur.m);
+    const earned = mo.total;
+    const counts = state.types
+      .filter((t) => !t.isShift)
+      .map((t) => ({ t, n: keys.filter((k) => state.days[k] && state.days[k].t === t.id).length }))
+      .filter((x) => x.n);
+    $('summary').innerHTML =
+      '<div class="big"><b>' + shifts + '</b> ' + plural(shifts, 'смена', 'смены', 'смен') + '</div>' +
+      '<div class="big"><b>' + rub(earned) + '</b> ' + (mo.fines ? 'чистыми' : 'заработок') +
+        (mo.fines ? '<small class="fine-text">штрафы −' + rub2(mo.fines) + '</small>' : '') +
+        (earned ? '<small>пришло ' + rub(mo.got) + ' · ждём ' + rub(mo.coming) + '</small>' : '') + '</div>' +
+      '<div class="chips">' + counts.map((x) => '<span class="chip"><i style="background:' + x.t.color + '"></i>' + esc(x.t.name) + ': ' + x.n + '</span>').join('') + '</div>';
+
+    const bad = [...longStreakDays()].filter((k) => keys.includes(k));
+    $('hint').textContent = bad.length
+      ? 'Красная рамка: больше ' + state.settings.maxStreak + ' смен подряд, тяжеловато.'
+      : brush === 'edit' ? 'Режим деталей: тапни день, чтобы добавить сумму или заметку.'
+      : 'Выбери тип снизу и тапай по дням. Повторный тап снимает. Долгое нажатие открывает детали.';
+  }
+
+  function renderPalette() {
+    const p = $('palette');
+    const items = state.types.map((t) =>
+      '<button type="button" class="swatch' + (brush === t.id ? ' on' : '') + '" data-brush="' + t.id + '">' +
+      '<i style="background:' + t.color + '"></i>' + esc(t.name) + '</button>');
+    items.push('<button type="button" class="swatch' + (brush === 'erase' ? ' on' : '') + '" data-brush="erase"><i class="erase"></i>Ластик</button>');
+    items.push('<button type="button" class="swatch' + (brush === 'edit' ? ' on' : '') + '" data-brush="edit"><i class="edit">✎</i>Детали</button>');
+    p.innerHTML = items.join('');
+  }
+
+  function renderGoal() {
+    const items = spendOf(cur.y, cur.m);
+    const fromSpend = items.length > 0;
+    const need = fromSpend
+      ? items.filter((i) => !i.paid).reduce((s, i) => s + (Number(i.amt) || 0), 0)
+      : Number(state.settings.goal) || 0;
+    if (!fromSpend && !need) { $('goal').innerHTML = ''; return; }
+    const mo = money(cur.y, cur.m);
+    const withGot = !!state.settings.countGot;
+    const have = mo.coming + (withGot ? mo.got : 0);
+    const pct = need ? Math.min(100, Math.round((have / need) * 100)) : 100;
+    const diff = have - need;
+    const perShift = (state.types.find((t) => t.isShift) || {}).pay || 0;
+    const more = perShift && diff < 0 ? Math.ceil(-diff / perShift) : 0;
+    const left = mo.future.filter(isShift).length;
+    let verdict;
+    if (!need) verdict = 'Все траты закрыты, дальше всё в плюс.';
+    else if (diff >= 0) verdict = 'Хватает' + (diff ? ', сверху останется ' + rub(diff) : ' впритык') + '.';
+    else verdict = 'Не хватает ' + rub(-diff) + (more ? ', это ещё ' + more + ' ' + plural(more, 'смена', 'смены', 'смен') : '') + '.';
+    $('goal').innerHTML =
+      '<div class="goal-head"><span>' + (fromSpend ? 'Нужно на траты' : 'Цель') + '</span><b>' + rub(need) + '</b></div>' +
+      '<div class="bar"><div style="width:' + pct + '%"></div></div>' +
+      '<div class="goal-stats">' +
+        '<div><b>' + rub(mo.coming) + '</b><span>ещё придёт' + (left ? ' за ' + left + ' ' + plural(left, 'смену', 'смены', 'смен') : '') + '</span></div>' +
+        '<div><b>' + pct + '%</b><span>покрыто</span></div>' +
+      '</div>' +
+      '<p class="verdict ' + (diff >= 0 ? 'ok' : 'bad') + '">' + verdict + '</p>' +
+      '<div class="seg" role="group" aria-label="Что считать в цели">' +
+        '<button type="button" data-got="0" class="' + (withGot ? '' : 'on') + '">Только будущие</button>' +
+        '<button type="button" data-got="1" class="' + (withGot ? 'on' : '') + '">+ уже пришло</button>' +
+      '</div>' +
+      (mo.got ? '<p class="muted small">Уже пришло ' + rub(mo.got) + (withGot ? ', считаю в цели.' : ', в цели не считаю.') + '</p>' : '');
+  }
+
+  function renderSpend() {
+    const items = spendOf(cur.y, cur.m).slice().sort((p, q) => (p.date || '9999') < (q.date || '9999') ? -1 : 1);
+    const cov = coverage(cur.y, cur.m);
+    const total = items.reduce((s, i) => s + (Number(i.amt) || 0), 0);
+    const paid = items.filter((i) => i.paid).reduce((s, i) => s + (Number(i.amt) || 0), 0);
+    $('spend-total').textContent = items.length ? rub(paid) + ' из ' + rub(total) : '';
+    $('spend-list').innerHTML = items.length ? items.map((i) => {
+      const c = cov.get(i.id);
+      const status = i.paid ? '<span class="st done">оплачено</span>'
+        : c && c.ok ? '<span class="st ok">' + (i.date ? 'успеваешь к ' + dayMonth(i.date) : 'хватает') + '</span>'
+        : '<span class="st bad">' + (i.date ? 'к ' + dayMonth(i.date) + ' ' : '') + 'не хватит ' + rub(c ? c.short : i.amt) + '</span>';
+      return '<li class="sp' + (i.paid ? ' paid' : '') + '" data-id="' + i.id + '">' +
+        '<button type="button" class="tick" data-tick="' + i.id + '" aria-label="Оплачено">' + (i.paid ? '✓' : '') + '</button>' +
+        '<button type="button" class="sp-body" data-edit="' + i.id + '"><span class="sp-name">' + esc(i.name) + '</span>' + status + '</button>' +
+        '<b class="sp-amt">' + rub(i.amt) + '</b></li>';
+    }).join('') : '<li class="muted empty">Добавь, на что копишь: квартира, подарки. Цель посчитается сама.</li>';
+  }
+
+  function renderPayouts() {
+    const pays = payoutsIn(cur.y, cur.m);
+    $('payouts-total').textContent = pays.length ? rub(pays.reduce((a, [, e]) => a + e.sum, 0)) : '0 ₽';
+    $('payouts').innerHTML = pays.length
+      ? pays.map(([k, e]) => {
+          const d = parseKey(k);
+          const got = e.keys.every(isGot);
+          return '<li class="' + (got ? 'got' : '') + '"><span>' + d.getDate() + ' ' + MONTHS_GEN[d.getMonth()] + ', ' + WD_LONG[(d.getDay() + 6) % 7] +
+            '<small>' + (got ? 'пришло' : 'за ' + e.from.join(', ')) + '</small></span><b>' + rub(e.sum) + '</b></li>';
+        }).join('')
+      : '<li class="muted">В этом месяце выплат нет</li>';
+  }
+
+
+  // ---------- деньги по дням ----------
+  /** План денег на руках: + выплаты в свои даты, − траты к своим срокам (без срока в конце месяца) */
+  function flow(y, m) {
+    const keys = monthKeys(y, m);
+    const inc = new Map(payoutsIn(y, m).map(([k, e]) => [k, e.sum]));
+    const out = new Map();
+    spendOf(y, m).forEach((i) => {
+      const k = i.date && keys.includes(i.date) ? i.date : keys[keys.length - 1];
+      out.set(k, (out.get(k) || 0) + (Number(i.amt) || 0));
+    });
+    let bal = 0;
+    return keys.map((k) => { bal += (inc.get(k) || 0) - (out.get(k) || 0); return { k, bal, inc: inc.get(k) || 0, out: out.get(k) || 0 }; });
+  }
+
+  let flowPts = [], flowSel = null;
+  const signed = (n) => (n > 0 ? '+' : n < 0 ? '−' : '') + rub(Math.abs(n));
+  /** Плавная кривая через точки (монотонный сплайн, без «перелётов» за значения) */
+  function smooth(P) {
+    if (P.length < 2) return '';
+    const n = P.length, dx = [], dy = [], s = [], m = [];
+    for (let i = 0; i < n - 1; i++) { dx[i] = P[i + 1][0] - P[i][0]; dy[i] = P[i + 1][1] - P[i][1]; s[i] = dy[i] / dx[i]; }
+    m[0] = s[0]; m[n - 1] = s[n - 2];
+    for (let i = 1; i < n - 1; i++) m[i] = s[i - 1] * s[i] <= 0 ? 0 : (s[i - 1] + s[i]) / 2;
+    for (let i = 0; i < n - 1; i++) {
+      if (s[i] === 0) { m[i] = 0; m[i + 1] = 0; continue; }
+      const a = m[i] / s[i], c = m[i + 1] / s[i], q = a * a + c * c;
+      if (q > 9) { const t = 3 / Math.sqrt(q); m[i] = t * a * s[i]; m[i + 1] = t * c * s[i]; }
+    }
+    let d = 'M' + P[0][0].toFixed(1) + ' ' + P[0][1].toFixed(1);
+    for (let i = 0; i < n - 1; i++) {
+      const h = dx[i] / 3;
+      d += ' C' + (P[i][0] + h).toFixed(1) + ' ' + (P[i][1] + m[i] * h).toFixed(1) + ' ' + (P[i + 1][0] - h).toFixed(1) + ' ' + (P[i + 1][1] - m[i + 1] * h).toFixed(1) + ' ' + P[i + 1][0].toFixed(1) + ' ' + P[i + 1][1].toFixed(1);
+    }
+    return d;
+  }
+
+  function renderFlow() {
+    const pts = flowPts = flow(cur.y, cur.m);
+    const W = 340, H = 170, P = { l: 4, r: 4, t: 18, b: 24 };
+    const vals = pts.map((p) => p.bal);
+    const max = Math.max(1000, ...vals) * 1.08, min = Math.min(0, ...vals) * 1.08;
+    const X = (i) => P.l + (i / Math.max(1, pts.length - 1)) * (W - P.l - P.r);
+    const Yv = (v) => P.t + (1 - (v - min) / (max - min || 1)) * (H - P.t - P.b);
+    // точка на начало месяца + конец каждого дня: кривая идёт «шагом», но мягко
+    const XY = [[X(0), Yv(0)]];
+    pts.forEach((p, i) => XY.push([X(i) + 0.001 + (i ? 0 : 0.5), Yv(p.bal)]));
+    const line = smooth(XY);
+    const base = Yv(0);
+    const area = line + ' L' + X(pts.length - 1).toFixed(1) + ' ' + (H - P.b) + ' L' + X(0) + ' ' + (H - P.b) + ' Z';
+    const ti = pts.findIndex((p) => p.k === todayKey);
+    const ticks = [0, 7, 14, 21, pts.length - 1].map((i) => '<text x="' + X(i) + '" y="' + (H - 6) + '" text-anchor="' + (i === 0 ? 'start' : i === pts.length - 1 ? 'end' : 'middle') + '">' + (i + 1) + '</text>').join('');
+    const grid = [0.25, 0.5, 0.75].map((f) => { const v = min + (max - min) * f; return '<line x1="0" x2="' + W + '" y1="' + Yv(v) + '" y2="' + Yv(v) + '" class="gl"/>'; }).join('');
+    const marks = pts.map((p, i) => {
+      let s = '';
+      if (p.out) s += '<g class="mk out" transform="translate(' + X(i) + ' ' + Yv(p.bal) + ')"><circle r="7" class="halo"/><circle r="3.6"/></g>';
+      else if (p.inc) s += '<circle cx="' + X(i) + '" cy="' + Yv(p.bal) + '" r="2.4" class="mk-in"/>';
+      return s;
+    }).join('');
+    $('flow-chart').innerHTML =
+      '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Деньги на руках по дням">' +
+      '<defs>' +
+        '<linearGradient id="fa" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#9b6bff" stop-opacity=".55"/><stop offset=".6" stop-color="#7b3fe4" stop-opacity=".12"/><stop offset="1" stop-color="#7b3fe4" stop-opacity="0"/></linearGradient>' +
+        '<linearGradient id="fl" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#6d5dfc"/><stop offset=".55" stop-color="#b48cff"/><stop offset="1" stop-color="#ff7eb3"/></linearGradient>' +
+        '<filter id="glow" x="-10%" y="-40%" width="120%" height="180%"><feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>' +
+        '<clipPath id="neg"><rect x="0" y="' + base + '" width="' + W + '" height="' + H + '"/></clipPath>' +
+        '<clipPath id="past"><rect x="0" y="0" width="' + (ti >= 0 ? X(ti) : ti === -1 && todayKey > pts[pts.length - 1].k ? W : 0) + '" height="' + H + '"/></clipPath>' +
+      '</defs>' + grid +
+      '<line x1="0" x2="' + W + '" y1="' + base + '" y2="' + base + '" class="zero"/>' +
+      '<path d="' + area + '" fill="url(#fa)"/>' +
+      '<path d="' + area + '" class="neg" clip-path="url(#neg)"/>' +
+      '<path d="' + line + '" class="line" stroke="url(#fl)" filter="url(#glow)"/>' +
+      '<path d="' + line + '" class="line-past" clip-path="url(#past)"/>' +
+      marks +
+      (ti >= 0 ? '<g class="now" transform="translate(' + X(ti) + ' ' + Yv(pts[ti].bal) + ')"><circle r="9" class="pulse"/><circle r="4.5"/></g>' : '') +
+      '<g id="cursor" class="cursor" style="display:none"><line y1="' + P.t + '" y2="' + (H - P.b) + '"/><circle r="5"/></g>' +
+      ticks + '</svg>';
+    $('flow-chart').dataset.w = W; $('flow-chart')._geo = { X, Yv };
+    const end = pts[pts.length - 1].bal;
+    $('flow-min').textContent = 'к концу ' + signed(end);
+    $('flow-min').className = 'flow-pill' + (end < 0 ? ' bad' : '');
+    const low = pts.reduce((a, p) => (p.bal < a.bal ? p : a), pts[0]);
+    const first = pts.find((p) => p.bal < 0);
+    $('flow-note').innerHTML = first
+      ? '<span class="neg-t">' + dayMonth(first.k) + ' уйдёшь в минус' + (low.k !== first.k ? ', глубже всего ' + dayMonth(low.k) + ': ' : ' на ') + rub(-low.bal) + '.</span> Сдвинь трату или добавь смен до этой даты.'
+      : 'В минус не уходишь ни разу. Веди пальцем по графику, покажу любой день.';
+    flowSel = null; flowHead();
+  }
+
+  function flowHead(i) {
+    const pts = flowPts; if (!pts.length) return;
+    const ti = pts.findIndex((p) => p.k === todayKey);
+    const idx = typeof i === 'number' ? i : ti >= 0 ? ti : todayKey > pts[pts.length - 1].k ? pts.length - 1 : 0;
+    const p = pts[idx];
+    $('flow-cap').textContent = typeof i === 'number' ? dayMonth(p.k) + ', ' + WD_LONG[(parseKey(p.k).getDay() + 6) % 7] : ti >= 0 ? 'На руках сегодня' : 'На руках ' + dayMonth(p.k);
+    $('flow-val').textContent = (p.bal < 0 ? '−' : '') + rub(Math.abs(p.bal));
+    $('flow-val').classList.toggle('bad', p.bal < 0);
+    const names = spendOf(cur.y, cur.m).filter((s) => (s.date && s.date === p.k) || (!s.date && idx === pts.length - 1)).map((s) => esc(s.name));
+    $('flow-ev').innerHTML = (p.inc ? '<em class="in">+' + rub(p.inc) + ' выплата</em>' : '') + (p.out ? '<em class="out">−' + rub(p.out) + (names.length ? ' ' + names.join(', ') : '') + '</em>' : '');
+  }
+
+  (function flowScrub() {
+    const el = $('flow-chart');
+    const pick = (e) => {
+      const svg = el.querySelector('svg'); if (!svg || !el._geo) return;
+      const r = svg.getBoundingClientRect();
+      const x = ((e.clientX - r.left) / r.width) * Number(el.dataset.w);
+      const n = flowPts.length;
+      let best = 0, bd = 1e9;
+      for (let i = 0; i < n; i++) { const d = Math.abs(el._geo.X(i) - x); if (d < bd) { bd = d; best = i; } }
+      if (best !== flowSel && navigator.vibrate) navigator.vibrate(4);
+      flowSel = best;
+      const c = el.querySelector('#cursor');
+      c.style.display = '';
+      c.setAttribute('transform', 'translate(' + el._geo.X(best) + ' 0)');
+      c.querySelector('circle').setAttribute('cy', el._geo.Yv(flowPts[best].bal));
+      flowHead(best);
+    };
+    const stop = () => { const c = el.querySelector('#cursor'); if (c) c.style.display = 'none'; flowSel = null; flowHead(); };
+    el.addEventListener('pointerdown', (e) => { el.setPointerCapture(e.pointerId); pick(e); });
+    el.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse' || el.hasPointerCapture(e.pointerId)) pick(e); });
+    el.addEventListener('pointerup', stop); el.addEventListener('pointercancel', stop); el.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') stop(); });
+  })();
+
+  // ---------- итоги ----------
+  const relDay = (k) => {
+    const n = Math.round((parseKey(k) - parseKey(todayKey)) / 864e5);
+    return n === 0 ? 'сегодня' : n === 1 ? 'завтра' : n === 2 ? 'послезавтра' : 'через ' + n + ' ' + plural(n, 'день', 'дня', 'дней');
+  };
+  function renderStats() {
+    const keys = monthKeys(cur.y, cur.m);
+    const shifts = keys.filter(isShift);
+    const done = shifts.filter((k) => k < todayKey).length;
+    const mo = money(cur.y, cur.m);
+    const off = keys.filter((k) => state.days[k] && !isShift(k)).length;
+    let best = 0, run = 0;
+    keys.forEach((k) => { run = isShift(k) ? run + 1 : 0; best = Math.max(best, run); });
+
+    const all = Object.keys(state.days).sort();
+    const next = all.find((k) => k >= todayKey && isShift(k));
+    let streak = 0;
+    if (next) { let k = next; while (isShift(k)) { streak++; k = keyOf(addDays(parseKey(k), 1)); } }
+    const freeDay = next ? keyOf(addDays(parseKey(next), streak)) : null;
+    const pays = [];
+    for (let i = 0; i < 3; i++) { const d = new Date(now.getFullYear(), now.getMonth() + i, 1); pays.push(...payoutsIn(d.getFullYear(), d.getMonth())); }
+    const np = pays.find(([k]) => k >= todayKey);
+    const wd = (k) => WD_LONG[(parseKey(k).getDay() + 6) % 7];
+    $('next-card').innerHTML = next
+      ? '<div class="nc-main"><span class="muted">Следующая смена</span><b>' + relDay(next) + '</b><small>' + dayMonth(next) + ', ' + wd(next) + '</small></div>' +
+        '<div class="nc-side"><div><b>' + streak + ' ' + plural(streak, 'смена', 'смены', 'смен') + ' подряд</b><span>выходной ' + dayMonth(freeDay) + '</span></div>' +
+        (np ? '<div><b>' + rub(np[1].sum) + '</b><span>придёт ' + dayMonth(np[0]) + '</span></div>' : '') + '</div>'
+      : '<div class="nc-main"><span class="muted">Следующая смена</span><b>не стоит</b><small>Расставь смены на вкладке «График»</small></div>';
+
+    const avg = shifts.length ? mo.total / shifts.length : 0;
+    const cells = [
+      [shifts.length, plural(shifts.length, 'смена', 'смены', 'смен') + ' в месяце'],
+      [done + ' / ' + shifts.length, 'уже отработал'],
+      [rub(mo.total), 'чистыми за месяц'],
+      [rub(mo.gross), 'грязными'],
+      ['−' + rub2(mo.fines), 'штрафы за месяц'],
+      [rub(avg), 'в среднем за смену чистыми'],
+      [off, plural(off, 'выходной', 'выходных', 'выходных')],
+      [best, 'смен подряд максимум'],
+    ];
+    $('stat-grid').innerHTML = cells.map(([b, s]) => '<div class="st-cell"><b>' + b + '</b><span>' + s + '</span></div>').join('');
+
+    const months = [];
+    for (let i = -4; i <= 1; i++) { const d = new Date(cur.y, cur.m + i, 1); months.push({ y: d.getFullYear(), m: d.getMonth(), sum: money(d.getFullYear(), d.getMonth()).total }); }
+    const top = Math.max(1, ...months.map((x) => x.sum));
+    $('year-total').textContent = rub(months.reduce((a, x) => a + x.sum, 0));
+    $('months-chart').innerHTML = months.map((x) =>
+      '<div class="mc' + (x.y === cur.y && x.m === cur.m ? ' on' : '') + '"><span class="mc-v">' + (x.sum ? fmtK(x.sum) : '') + '</span>' +
+      '<i style="height:' + Math.max(3, Math.round((x.sum / top) * 100)) + '%"></i><span class="mc-m">' + MONTHS[x.m].slice(0, 3).toLowerCase() + '</span></div>').join('');
+  }
+
+  // ---------- вкладки ----------
+  let tab = localStorage.getItem('grafik-smen.tab') || 'plan';
+  function showTab(t) {
+    tab = ['plan', 'money', 'stats'].includes(t) ? t : 'plan';
+    localStorage.setItem('grafik-smen.tab', tab);
+    document.querySelectorAll('.tab').forEach((el) => { el.hidden = el.dataset.tab !== tab; });
+    document.querySelectorAll('#tabbar [data-go]').forEach((b) => b.classList.toggle('on', b.dataset.go === tab));
+    document.body.dataset.tab = tab;
+  }
+  $('tabbar').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-go]'); if (!b) return;
+    if (navigator.vibrate) navigator.vibrate(6);
+    showTab(b.dataset.go); scrollTo({ top: 0 });
+  });
+
+  function render() {
+    renderGrid();
+    renderSummary();
+    renderPalette();
+    renderGoal();
+    renderSpend();
+    renderPayouts();
+    renderFines();
+    renderFlow();
+    renderStats();
+  }
+
+  // ---------- день ----------
+  function paint(key) {
+    if (brush === 'edit') return openDay(key);
+    if (brush === 'erase') { delete state.days[key]; return persist(); }
+    const d = state.days[key];
+    if (d && d.t === brush) {
+      delete state.days[key];
+    } else {
+      state.days[key] = { t: brush };
+      if (d && d.note) state.days[key].note = d.note;
+      if (d && typeof d.got === 'boolean') state.days[key].got = d.got;
+    }
+    if (navigator.vibrate) navigator.vibrate(8);
+    persist();
+  }
+
+  function openDay(key) {
+    editing = key;
+    const d = state.days[key] || {};
+    const dt = parseKey(key);
+    $('day-title').textContent = dt.getDate() + ' ' + MONTHS_GEN[dt.getMonth()] + ', ' + WD_LONG[(dt.getDay() + 6) % 7];
+    $('day-types').innerHTML = state.types.map((t) =>
+      '<label class="swatch' + (d.t === t.id ? ' on' : '') + '"><input type="radio" name="dt" value="' + t.id + '"' + (d.t === t.id ? ' checked' : '') + ' hidden>' +
+      '<i style="background:' + t.color + '"></i>' + esc(t.name) + '</label>').join('');
+    $('day-amount').value = typeof d.amt === 'number' ? d.amt : '';
+    $('day-note').value = d.note || '';
+    $('day-got').checked = isGot(key);
+    $('day-got-hint').textContent = 'по графику ' + dayMonth(keyOf(payDate(key)));
+    $('day-got-row').hidden = !amountOf(key) && !(d.t && (typeById(d.t) || {}).pay);
+    $('day-dialog').showModal();
+  }
+
+  $('day-types').addEventListener('change', () => {
+    [...$('day-types').children].forEach((l) => l.classList.toggle('on', l.querySelector('input').checked));
+  });
+
+  $('day-dialog').addEventListener('close', () => {
+    const v = $('day-dialog').returnValue;
+    if (!editing) return;
+    if (v === 'clear') delete state.days[editing];
+    if (v === 'save') {
+      const t = (document.querySelector('input[name="dt"]:checked') || {}).value;
+      const amtRaw = $('day-amount').value.trim();
+      const note = $('day-note').value.trim();
+      if (!t && !note && !amtRaw) delete state.days[editing];
+      else {
+        const e = { t: t || (state.days[editing] || {}).t || state.types[0].id };
+        if (amtRaw !== '') e.amt = Math.max(0, Number(amtRaw));
+        if (note) e.note = note;
+        if ($('day-got').checked !== autoGot(editing)) e.got = $('day-got').checked;
+        state.days[editing] = e;
+      }
+    }
+    editing = null;
+    $('day-dialog').returnValue = '';
+    persist();
+  });
+
+  // тап и долгое нажатие по дню
+  let pressTimer = null, longFired = false;
+  $('grid').addEventListener('pointerdown', (e) => {
+    const c = e.target.closest('.day'); if (!c) return;
+    longFired = false;
+    pressTimer = setTimeout(() => { longFired = true; openDay(c.dataset.key); }, 450);
+  });
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach((ev) =>
+    $('grid').addEventListener(ev, () => clearTimeout(pressTimer)));
+  $('grid').addEventListener('click', (e) => {
+    const c = e.target.closest('.day'); if (!c) return;
+    if (longFired) { longFired = false; return; }
+    paint(c.dataset.key);
+  });
+  $('grid').addEventListener('contextmenu', (e) => { if (e.target.closest('.day')) e.preventDefault(); });
+
+  $('palette').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-brush]'); if (!b) return;
+    brush = b.dataset.brush;
+    renderPalette(); renderSummary();
+  });
+
+  $('goal').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-got]'); if (!b) return;
+    state.settings.countGot = b.dataset.got === '1';
+    persist();
+  });
+
+  // ---------- траты ----------
+  let spendEditing = null;
+  function openSpend(id) {
+    const i = (state.spend || []).find((x) => x.id === id);
+    spendEditing = i ? i.id : null;
+    $('spend-title').textContent = i ? 'Трата' : 'Новая трата';
+    $('sp-name').value = i ? i.name : '';
+    $('sp-amt').value = i ? i.amt : '';
+    $('sp-date').value = i ? i.date || '' : '';
+    $('sp-date').min = ymOf(cur.y, cur.m) + '-01';
+    $('sp-date').max = keyOf(new Date(cur.y, cur.m + 1, 0));
+    $('sp-del').hidden = !i;
+    $('spend-dialog').showModal();
+    if (!i) setTimeout(() => $('sp-name').focus(), 50);
+  }
+  $('add-spend').addEventListener('click', () => openSpend(null));
+  $('spend-list').addEventListener('click', (e) => {
+    const t = e.target.closest('[data-tick]');
+    if (t) {
+      const i = state.spend.find((x) => x.id === t.dataset.tick);
+      i.paid = !i.paid; if (navigator.vibrate) navigator.vibrate(8);
+      return persist();
+    }
+    const ed = e.target.closest('[data-edit]');
+    if (ed) openSpend(ed.dataset.edit);
+  });
+  $('spend-dialog').addEventListener('close', () => {
+    const v = $('spend-dialog').returnValue;
+    $('spend-dialog').returnValue = '';
+    if (v === 'del' && spendEditing) state.spend = state.spend.filter((x) => x.id !== spendEditing);
+    if (v === 'save') {
+      const name = $('sp-name').value.trim();
+      const amt = Math.max(0, Number($('sp-amt').value) || 0);
+      if (!name || !amt) { spendEditing = null; return toast('Нужно название и сумма'); }
+      const date = $('sp-date').value || '';
+      if (spendEditing) Object.assign(state.spend.find((x) => x.id === spendEditing), { name, amt, date });
+      else state.spend.push({ id: 's' + Date.now().toString(36), m: ymOf(cur.y, cur.m), name, amt, date, paid: false });
+    }
+    spendEditing = null;
+    persist();
+  });
+
+  // ---------- навигация ----------
+  const shift = (n) => { const d = new Date(cur.y, cur.m + n, 1); cur = { y: d.getFullYear(), m: d.getMonth() }; render(); };
+  $('prev').addEventListener('click', () => shift(-1));
+  $('next').addEventListener('click', () => shift(1));
+  let sx = null;
+  $('grid').addEventListener('touchstart', (e) => { sx = e.touches[0].clientX; }, { passive: true });
+  $('grid').addEventListener('touchend', (e) => {
+    if (sx === null) return;
+    const dx = e.changedTouches[0].clientX - sx; sx = null;
+    if (Math.abs(dx) > 70) { clearTimeout(pressTimer); shift(dx < 0 ? 1 : -1); }
+  });
+
+  // ---------- настройки ----------
+  function renderTypes() {
+    $('types-list').innerHTML = state.types.map((t, i) =>
+      '<div class="type-row" data-i="' + i + '">' +
+      '<input type="color" value="' + t.color + '" data-f="color" aria-label="Цвет">' +
+      '<input type="text" value="' + esc(t.name) + '" data-f="name" maxlength="16" aria-label="Название" placeholder="Название">' +
+      '<button type="button" class="icon-btn del" data-del="' + i + '" aria-label="Удалить тип">✕</button>' +
+      '<div class="sub">' +
+      '<input type="text" value="' + esc(t.short || '') + '" data-f="short" maxlength="10" aria-label="Подпись в клетке" placeholder="Подпись в клетке">' +
+      '<input type="number" value="' + (t.pay || 0) + '" data-f="pay" min="0" step="100" inputmode="numeric" aria-label="Ставка, ₽" placeholder="₽">' +
+      '<label class="chk"><input type="checkbox" data-f="isShift"' + (t.isShift ? ' checked' : '') + '>смена</label>' +
+      '</div>' +
+      '</div>').join('');
+  }
+
+  $('open-settings').addEventListener('click', () => {
+    $('set-goal').value = state.settings.goal;
+    $('set-delay').value = state.settings.delay;
+    $('set-streak').value = state.settings.maxStreak;
+    renderTypes();
+    $('settings').showModal();
+  });
+
+  $('types-list').addEventListener('input', (e) => {
+    const row = e.target.closest('.type-row'); if (!row) return;
+    const t = state.types[Number(row.dataset.i)];
+    const f = e.target.dataset.f;
+    if (f === 'pay') t.pay = Math.max(0, Number(e.target.value) || 0);
+    else if (f === 'isShift') t.isShift = e.target.checked;
+    else t[f] = e.target.value;
+    persist();
+  });
+
+  $('types-list').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-del]'); if (!b) return;
+    if (state.types.length <= 1) return toast('Хотя бы один тип должен остаться');
+    const t = state.types[Number(b.dataset.del)];
+    const used = Object.values(state.days).filter((d) => d.t === t.id).length;
+    if (used && !confirm('«' + t.name + '» стоит в ' + used + ' ' + plural(used, 'дне', 'днях', 'днях') + '. Удалить вместе с ними?')) return;
+    Object.keys(state.days).forEach((k) => { if (state.days[k].t === t.id) delete state.days[k]; });
+    state.types.splice(Number(b.dataset.del), 1);
+    if (brush === t.id) brush = state.types[0].id;
+    renderTypes(); persist();
+  });
+
+  $('add-type').addEventListener('click', () => {
+    const colors = ['#2fb47c', '#3d8bfd', '#ff8a3d', '#a0a8b8', '#00b8d9'];
+    state.types.push({ id: 't' + Date.now().toString(36), name: 'Новый', short: '', color: colors[state.types.length % colors.length], pay: 0, isShift: false });
+    renderTypes(); persist();
+    const rows = $('types-list').querySelectorAll('.type-row');
+    rows[rows.length - 1].querySelector('[data-f="name"]').select();
+  });
+
+  ['set-goal', 'set-delay', 'set-streak'].forEach((id) => $(id).addEventListener('input', () => {
+    state.settings.goal = Math.max(0, Number($('set-goal').value) || 0);
+    state.settings.delay = Math.max(0, Number($('set-delay').value) || 0);
+    state.settings.maxStreak = Math.max(1, Number($('set-streak').value) || 1);
+    persist();
+  }));
+
+  // ---------- штрафы ----------
+  const DEFAULT_WHY = 'Разделение ответственности по ШК';
+  function renderFines() {
+    const ym = ymOf(cur.y, cur.m);
+    const items = (state.fines || []).filter((f) => f.date.slice(0, 7) === ym)
+      .slice().sort((p, q) => (p.date < q.date ? 1 : -1));
+    const mo = money(cur.y, cur.m);
+    $('fines-total').textContent = items.length ? '−' + rub2(items.reduce((s, f) => s + (Number(f.amt) || 0), 0)) : '0 ₽';
+    $('fines-net').innerHTML = mo.gross || mo.fines
+      ? '<span>Грязными <b>' + rub(mo.gross) + '</b></span><span>Штрафы <b class="fine-text">−' + rub2(mo.fines) + '</b></span><span>Чистыми <b>' + rub(mo.total) + '</b></span>'
+      : '';
+    $('fines-list').innerHTML = items.length ? items.map((f) =>
+      '<li><button type="button" class="fine-row" data-fine="' + f.id + '"><span>' + dayMonth(f.date) +
+      '<small>' + esc(f.why || 'Штраф') + '</small></span><b class="fine-text">−' + rub2(f.amt) + '</b></button></li>').join('')
+      : '<li class="muted empty">Штрафов нет, красавчик. Если прилетит, впиши сюда, и чистый доход пересчитается сам.</li>';
+    const whys = [...new Set([DEFAULT_WHY, ...(state.fines || []).map((f) => f.why).filter(Boolean)])];
+    $('fine-whys').innerHTML = whys.map((w) => '<option value="' + esc(w) + '"></option>').join('');
+  }
+
+  let fineEditing = null;
+  function openFine(id) {
+    const f = (state.fines || []).find((x) => x.id === id);
+    fineEditing = f ? f.id : null;
+    $('fine-title').textContent = f ? 'Штраф' : 'Новый штраф';
+    $('fn-amt').value = f ? f.amt : '';
+    const inMonth = todayKey.slice(0, 7) === ymOf(cur.y, cur.m);
+    $('fn-date').value = f ? f.date : inMonth ? todayKey : ymOf(cur.y, cur.m) + '-01';
+    $('fn-why').value = f ? f.why || '' : DEFAULT_WHY;
+    $('fn-del').hidden = !f;
+    $('fine-dialog').showModal();
+  }
+  $('add-fine').addEventListener('click', () => openFine(null));
+  $('fines-list').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-fine]'); if (b) openFine(b.dataset.fine);
+  });
+  $('fine-dialog').addEventListener('close', () => {
+    const v = $('fine-dialog').returnValue;
+    $('fine-dialog').returnValue = '';
+    if (!Array.isArray(state.fines)) state.fines = [];
+    if (v === 'del' && fineEditing) {
+      state.fines = state.fines.filter((f) => f.id !== fineEditing);
+      toast('Штраф удалён');
+    }
+    if (v === 'save') {
+      const amt = Math.round(Math.abs(Number(String($('fn-amt').value).replace(',', '.'))) * 100) / 100;
+      const date = $('fn-date').value;
+      if (amt && date) {
+        const why = $('fn-why').value.trim();
+        const f = fineEditing && state.fines.find((x) => x.id === fineEditing);
+        if (f) Object.assign(f, { amt, date, why });
+        else state.fines.push({ id: 'f' + Date.now().toString(36), amt, date, why });
+        toast('Минус ' + rub2(amt) + ', чистый доход пересчитан');
+      }
+    }
+    fineEditing = null;
+    persist();
+  });
+
+  // ---------- мелочи ----------
+  let tt;
+  function toast(msg) {
+    const el = $('toast'); el.textContent = msg; el.classList.add('show');
+    clearTimeout(tt); tt = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+  function esc(s) {
+    return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+  function textColor(hex) {
+    const h = hex.replace('#', '');
+    const r = parseInt(h.substr(0, 2), 16), g = parseInt(h.substr(2, 2), 16), b = parseInt(h.substr(4, 2), 16);
+    return (r * 299 + g * 587 + b * 114) / 1000 > 160 ? '#14161c' : '#ffffff';
+  }
+  window.textColor = textColor;
+
+  renderWeekdays();
+  showTab(tab);
+  render();
+})();

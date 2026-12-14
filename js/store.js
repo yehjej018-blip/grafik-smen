@@ -1,0 +1,57 @@
+/**
+ * Хранилище: всё лежит в localStorage одним объектом.
+ * days: { 'YYYY-MM-DD': { t: id типа, amt?: сумма, note?: текст, got?: пришли ли деньги (ручная отметка) } }
+ * spend: [{ id, m: 'YYYY-MM', name, amt, date?: 'YYYY-MM-DD', paid }]
+ * fines: [{ id, date: 'YYYY-MM-DD', amt, why }] — штрафы, вычитаются из заработка этого дня
+ */
+(function () {
+  const KEY = 'grafik-smen.v1';
+
+  const DEFAULT_TYPES = [
+    { id: 'shift', name: 'Смена', short: 'смена', color: '#7b3fe4', pay: 5000, isShift: true },
+    { id: 'rest', name: 'Отдых', short: 'отдых', color: '#3a3f4d', pay: 0, isShift: false },
+    { id: 'holiday', name: 'Праздник', short: 'НГ', color: '#f2b632', pay: 0, isShift: false },
+  ];
+
+  function seedDays() { return {}; }
+  function seedSpend() { return []; }
+  function seedFines() { return []; }
+
+  function defaults() {
+    return {
+      version: 3,
+      settings: { goal: 0, delay: 1, maxStreak: 4, countGot: false },
+      types: DEFAULT_TYPES.map((t) => ({ ...t })),
+      days: seedDays(),
+      spend: seedSpend(),
+      fines: [],
+    };
+  }
+
+  function valid(s) {
+    return s && typeof s === 'object' && Array.isArray(s.types) && s.days && typeof s.days === 'object' && s.settings;
+  }
+
+  function load() {
+    try {
+      const raw = localStorage.getItem(KEY);
+      if (!raw) return defaults();
+      const s = JSON.parse(raw);
+      if (!valid(s)) return defaults();
+      s.settings = { ...defaults().settings, ...s.settings };
+      // переход со старой версии: траты появились во второй
+      if (!Array.isArray(s.spend)) { s.spend = seedSpend(); s.version = 2; }
+      // штрафы появились в третьей
+      if (!Array.isArray(s.fines)) { s.fines = seedFines(); s.version = 3; }
+      return s;
+    } catch (e) {
+      return defaults();
+    }
+  }
+
+  function save(s) {
+    localStorage.setItem(KEY, JSON.stringify(s));
+  }
+
+  window.Store = { load, save, defaults, valid, KEY };
+})();

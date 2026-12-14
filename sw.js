@@ -4,7 +4,7 @@
  * дальше отдаём из кэша и тихо обновляем его в фоне (stale-while-revalidate).
  * При изменении файлов достаточно поднять версию CACHE.
  */
-const CACHE = 'grafik-smen-v2';
+const CACHE = 'grafik-smen-v3';
 const ASSETS = [
   './',
   './index.html',
